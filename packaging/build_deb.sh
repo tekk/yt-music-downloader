@@ -4,7 +4,7 @@ set -euo pipefail
 # Build Debian .deb package for yt-music-downloader
 # Usage: ./packaging/build_deb.sh <version> <output_dir> [binary_dir]
 
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.1.1}"
 # Strip leading 'v' if present (e.g. v0.0.2 -> 0.0.2)
 VERSION="${VERSION#v}"
 OUTPUT_DIR="${2:-dist}"
@@ -14,6 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PKG_DIR=$(mktemp -d -t yt-music-deb-XXXXXX)
+chmod 755 "$PKG_DIR"
 trap 'rm -rf "$PKG_DIR"' EXIT
 
 echo "==> Preparing Debian package structure in $PKG_DIR for version $VERSION..."

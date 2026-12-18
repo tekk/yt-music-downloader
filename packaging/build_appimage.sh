@@ -4,7 +4,7 @@ set -euo pipefail
 # Build Linux .AppImage package for yt-music-downloader
 # Usage: ./packaging/build_appimage.sh <version> <output_dir> [binary_dir]
 
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.1.1}"
 OUTPUT_DIR="${2:-dist}"
 BINARY_DIR="${3:-dist/bin}"
 
@@ -12,6 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 APPDIR=$(mktemp -d -t yt-music-appdir-XXXXXX)
+chmod 755 "$APPDIR"
 trap 'rm -rf "$APPDIR"' EXIT
 
 echo "==> Preparing AppDir structure in $APPDIR for version $VERSION..."
@@ -51,7 +52,8 @@ else
     exec "${HERE}/usr/bin/yt-music-gui" "$@"
 fi
 EOF
-chmod +x "$APPDIR/AppRun"
+chmod -R a+rX "$APPDIR"
+chmod a+rx "$APPDIR/AppRun"
 
 # 4. Download appimagetool if not available
 if ! command -v appimagetool &> /dev/null; then
