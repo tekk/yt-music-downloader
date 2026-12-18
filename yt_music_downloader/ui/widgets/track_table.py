@@ -10,6 +10,8 @@ from textual.widgets import DataTable
 
 from ...downloader import TrackInfo
 
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
 
 class TrackTable(Widget):
     """DataTable wrapper displaying playlist items and download progress."""
@@ -23,6 +25,9 @@ class TrackTable(Widget):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._row_keys: Dict[int, str] = {}  # track_index -> row_key
+        self._tracks_by_index: Dict[int, TrackInfo] = {}
+        self._spinner_idx: int = 0
+        self._spinner_timer = None
 
     def compose(self) -> ComposeResult:
         table = DataTable(id="tracks-table", cursor_type="row", zebra_stripes=True)
@@ -36,15 +41,55 @@ class TrackTable(Widget):
         table.add_column("Duration", key="duration")
         table.add_column("Status", key="status")
         table.add_column("Progress", key="progress")
+        self._spinner_timer = self.set_interval(0.12, self._tick_active_rows, pause=True)
 
-    def _render_status(self, status: str) -> Text:
+    def set_loading(self, loading: bool) -> None:
+        """Show or hide Textual's animated LoadingIndicator over the track table."""
+        table = self.query_one(DataTable)
+        table.loading = loading
+
+    def _has_active_tracks(self) -> bool:
+        return any(
+            t.status in ("Downloading", "Converting")
+            for t in self._tracks_by_index.values()
+        )
+
+    def _sync_spinner_timer(self) -> None:
+        if self._spinner_timer is None:
+            return
+        if self._has_active_tracks():
+            self._spinner_timer.resume()
+        else:
+            self._spinner_timer.pause()
+
+    def _tick_active_rows(self) -> None:
+        if not self._has_active_tracks():
+            if self._spinner_timer is not None:
+                self._spinner_timer.pause()
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % len(SPINNER_FRAMES)
+        table = self.query_one(DataTable)
+        if table.loading:
+            return
+        for idx, track in self._tracks_by_index.items():
+            if track.status in ("Downloading", "Converting"):
+                row_key = self._row_keys.get(idx)
+                if row_key:
+                    table.update_cell(row_key, "status", self._render_status(track.status, track.percent))
+                    table.update_cell(row_key, "progress", self._render_progress(track.percent, track.status))
+
+    def _render_status(self, status: str, percent: float = 0.0) -> Text:
         t = Text()
+        glyph = SPINNER_FRAMES[self._spinner_idx]
         if status == "Pending":
             t.append("⏳ Pending", style="dim")
         elif status == "Downloading":
-            t.append("⬇ Downloading", style="bold cyan")
+            if percent <= 0:
+                t.append(f"{glyph} Starting", style="bold cyan")
+            else:
+                t.append(f"{glyph} Downloading", style="bold cyan")
         elif status == "Converting":
-            t.append("🔄 Transcoding", style="bold yellow")
+            t.append(f"{glyph} Transcoding", style="bold yellow")
         elif status == "Done":
             t.append("✓ Done", style="bold green")
         elif status == "Error":
@@ -60,6 +105,9 @@ class TrackTable(Widget):
             return Text("100%", style="bold green")
         if status == "Pending":
             return Text("0%", style="dim")
+        if status == "Converting":
+            glyph = SPINNER_FRAMES[self._spinner_idx]
+            return Text(f"{glyph} FFmpeg", style="bold yellow")
         return Text(f"{percent:.0f}%", style="bold cyan")
 
     def populate(self, tracks: List[TrackInfo]) -> None:
@@ -67,9 +115,11 @@ class TrackTable(Widget):
         table = self.query_one(DataTable)
         table.clear()
         self._row_keys.clear()
+        self._tracks_by_index.clear()
 
         for track in tracks:
-            status_text = self._render_status(track.status)
+            self._tracks_by_index[track.index] = track
+            status_text = self._render_status(track.status, track.percent)
             progress_text = self._render_progress(track.percent, track.status)
             row_key = f"track-{track.index}"
             table.add_row(
@@ -83,6 +133,8 @@ class TrackTable(Widget):
             )
             self._row_keys[track.index] = row_key
 
+        self._sync_spinner_timer()
+
     def update_track(self, track: TrackInfo) -> None:
         """Update single row in the table."""
         table = self.query_one(DataTable)
@@ -90,11 +142,20 @@ class TrackTable(Widget):
         if not row_key:
             return
 
-        table.update_cell(row_key, "status", self._render_status(track.status))
+        self._tracks_by_index[track.index] = track
+        if track.title:
+            table.update_cell(row_key, "title", track.title)
+        if track.artist:
+            table.update_cell(row_key, "artist", track.artist)
+        table.update_cell(row_key, "status", self._render_status(track.status, track.percent))
         table.update_cell(row_key, "progress", self._render_progress(track.percent, track.status))
+        self._sync_spinner_timer()
 
     def clear(self) -> None:
         """Clear all rows."""
+        if self._spinner_timer is not None:
+            self._spinner_timer.pause()
         table = self.query_one(DataTable)
         table.clear()
         self._row_keys.clear()
+        self._tracks_by_index.clear()

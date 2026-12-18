@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
@@ -11,6 +13,8 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QVBoxLayout,
 )
+
+from .loading_spinner import LoadingSpinnerWidget
 
 
 def _format_bytes(b: int) -> str:
@@ -51,11 +55,22 @@ class ProgressCardWidget(QFrame):
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
 
-        # 1. Status Ticker Row
+        self._is_busy = False
+        self._indeterminate_track = False
+
+        # 1. Status Ticker Row (with inline animated spinner)
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(8)
+
+        self.spinner = LoadingSpinnerWidget(self, size=18, line_width=2.2, color="#00E5FF")
+        status_row.addWidget(self.spinner)
+
         self.lbl_status = QLabel("Ready to download")
         self.lbl_status.setFont(QFont("Roboto", 12))
         self.lbl_status.setStyleSheet("color: #00E5FF; font-weight: 500;")
-        layout.addWidget(self.lbl_status)
+        status_row.addWidget(self.lbl_status, stretch=1)
+        layout.addLayout(status_row)
 
         # 2. Track Progress Row
         track_row = QHBoxLayout()
@@ -101,6 +116,31 @@ class ProgressCardWidget(QFrame):
         self.overall_bar.setFormat("%p%")
         layout.addWidget(self.overall_bar)
 
+    def set_track_indeterminate(self, indeterminate: bool) -> None:
+        """Toggle indeterminate pulsing animation on the track progress bar."""
+        if indeterminate and not self._indeterminate_track:
+            self._indeterminate_track = True
+            self.track_bar.setRange(0, 0)
+        elif not indeterminate and self._indeterminate_track:
+            self._indeterminate_track = False
+            self.track_bar.setRange(0, 100)
+
+    def set_busy(
+        self,
+        busy: bool,
+        status_text: str = "",
+        indeterminate_track: bool = False,
+    ) -> None:
+        """Start or stop the inline loading spinner and optional indeterminate bar."""
+        self._is_busy = busy
+        if busy:
+            self.spinner.start()
+        else:
+            self.spinner.stop()
+        if status_text:
+            self.lbl_status.setText(status_text)
+        self.set_track_indeterminate(busy and indeterminate_track)
+
     def update_track(
         self,
         percent: float,
@@ -109,9 +149,14 @@ class ProgressCardWidget(QFrame):
         speed: float = 0.0,
         eta: int = 0,
         status_text: str = "",
+        indeterminate: Optional[bool] = None,
     ) -> None:
         """Update single track progress indicators."""
-        self.track_bar.setValue(int(min(max(percent, 0.0), 100.0)))
+        if indeterminate is True:
+            self.set_track_indeterminate(True)
+        else:
+            self.set_track_indeterminate(False)
+            self.track_bar.setValue(int(min(max(percent, 0.0), 100.0)))
         stat_str = f"{_format_bytes(downloaded)} / {_format_bytes(total)} • {_format_speed(speed)} • ETA: {_format_eta(eta)}"
         self.lbl_stats.setText(stat_str)
         if status_text:
@@ -127,7 +172,9 @@ class ProgressCardWidget(QFrame):
         self.lbl_status.setText(text)
 
     def reset(self) -> None:
-        """Reset progress bars to zero."""
+        """Reset progress bars and loading animations to idle state."""
+        self.set_busy(False)
+        self.set_track_indeterminate(False)
         self.track_bar.setValue(0)
         self.overall_bar.setValue(0)
         self.lbl_stats.setText("0 MB / 0 MB • -- MB/s • ETA: --:--")

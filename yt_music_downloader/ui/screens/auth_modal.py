@@ -30,6 +30,7 @@ from ...browser_auth import (
     import_and_filter_cookie_file,
 )
 from ...config import AppConfig
+from ..widgets.progress_panel import SPINNER_FRAMES
 
 
 class ConfirmButton(Button):
@@ -200,6 +201,13 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
         super().__init__(*args, **kwargs)
         self.config = config
         self._login_session: Optional[BrowserLoginSession] = None
+        self._browser_login_active: bool = False
+        self._sync_active: bool = False
+        self._sync_browser_name: str = ""
+        self._import_active: bool = False
+        self._import_file_name: str = ""
+        self._spinner_idx: int = 0
+        self._spinner_timer = None
 
     def action_dismiss_modal(self) -> None:
         """Close modal on Esc keypress."""
@@ -290,8 +298,47 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
                 yield ConfirmButton("✓ Accept & Continue", id="btn-close", classes="auth-btn-success")
 
     def on_mount(self) -> None:
+        self._spinner_timer = self.set_interval(0.1, self._tick_spinners, pause=True)
         self.refresh_status()
         self.log_message("[dim]Ready. Click 'Launch Browser & Login' to begin authentication.[/dim]")
+
+    def _sync_spinner_timer(self) -> None:
+        if self._spinner_timer is None:
+            return
+        if self._browser_login_active or self._sync_active or self._import_active:
+            self._spinner_timer.resume()
+        else:
+            self._spinner_timer.pause()
+
+    def _tick_spinners(self) -> None:
+        if not (self._browser_login_active or self._sync_active or self._import_active):
+            if self._spinner_timer is not None:
+                self._spinner_timer.pause()
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % len(SPINNER_FRAMES)
+        glyph = SPINNER_FRAMES[self._spinner_idx]
+
+        if self._browser_login_active:
+            self.query_one("#btn-browser-login", Button).label = f"{glyph} Waiting for Login..."
+            self.query_one("#footer-auth-status", Label).update(
+                Text.from_markup(f"[bold cyan]{glyph} Waiting for Google sign-in in browser...[/bold cyan]")
+            )
+
+        if self._sync_active:
+            self.query_one("#btn-sync-browser", Button).label = f"{glyph} Syncing..."
+            self.query_one("#feedback-sync", Label).update(
+                Text.from_markup(
+                    f"[cyan]{glyph} Extracting & filtering cookies from [bold]{self._sync_browser_name}[/bold]...[/cyan]"
+                )
+            )
+
+        if self._import_active:
+            self.query_one("#btn-load-file", Button).label = f"{glyph} Loading..."
+            self.query_one("#feedback-import", Label).update(
+                Text.from_markup(
+                    f"[cyan]{glyph} Importing & filtering [bold]{self._import_file_name}[/bold]...[/cyan]"
+                )
+            )
 
     def refresh_status(self) -> None:
         status = check_cookie_file(self.config.cookies_path)
@@ -367,8 +414,14 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
     @work(exclusive=True)
     async def start_browser_login(self) -> None:
         """Background worker running browser login."""
-        self.query_one("#btn-browser-login", Button).disabled = True
-        self.query_one("#btn-stop-login", Button).disabled = False
+        login_btn = self.query_one("#btn-browser-login", Button)
+        stop_btn = self.query_one("#btn-stop-login", Button)
+        login_btn.disabled = True
+        login_btn.set_class(True, "-loading")
+        stop_btn.disabled = False
+        self._browser_login_active = True
+        self._sync_spinner_timer()
+        self._tick_spinners()
 
         self.log_message("[bold cyan]▶ Starting browser session...[/bold cyan]")
         session = BrowserLoginSession(
@@ -377,40 +430,60 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
         )
         self._login_session = session
 
-        launched = session.launch_browser()
-        if not launched:
-            self.query_one("#btn-browser-login", Button).disabled = False
-            self.query_one("#btn-stop-login", Button).disabled = True
-            return
+        try:
+            launched = session.launch_browser()
+            if not launched:
+                return
 
-        status = await session.wait_for_login(timeout=300)
-        if status and status.is_authenticated:
-            self.log_message("[bold green]✓ Authentication successful! Cookies stored.[/bold green]")
-            self.config.save()
+            status = await session.wait_for_login(timeout=300)
+            if status and status.is_authenticated:
+                self.log_message("[bold green]✓ Authentication successful! Cookies stored.[/bold green]")
+                self.config.save()
+            else:
+                self.log_message("[yellow]Browser session finished or stopped.[/yellow]")
+        finally:
+            self._browser_login_active = False
+            self._sync_spinner_timer()
+            login_btn.disabled = False
+            login_btn.set_class(False, "-loading")
+            login_btn.label = "🚀 Launch Browser & Login"
+            stop_btn.disabled = True
             self.refresh_status()
-        else:
-            self.log_message("[yellow]Browser session finished or stopped.[/yellow]")
-
-        self.query_one("#btn-browser-login", Button).disabled = False
-        self.query_one("#btn-stop-login", Button).disabled = True
 
     def stop_browser_login(self) -> None:
         if self._login_session:
             self._login_session.stop()
             self.log_message("[red]Stopping browser session...[/red]")
-        self.query_one("#btn-browser-login", Button).disabled = False
+        self._browser_login_active = False
+        self._sync_spinner_timer()
+        login_btn = self.query_one("#btn-browser-login", Button)
+        login_btn.disabled = False
+        login_btn.set_class(False, "-loading")
+        login_btn.label = "🚀 Launch Browser & Login"
         self.query_one("#btn-stop-login", Button).disabled = True
+        self.refresh_status()
 
     @work(exclusive=True)
     async def sync_from_browser(self) -> None:
         """Sync cookies directly from an installed browser."""
         select = self.query_one("#select-browser", Select)
+        sync_btn = self.query_one("#btn-sync-browser", Button)
         feedback = self.query_one("#feedback-sync", Label)
         browser = select.value
         if not browser:
             return
 
-        feedback.update(Text.from_markup(f"[cyan]Extracting cookies from [bold]{browser}[/bold]...[/cyan]"))
+        self._sync_active = True
+        self._sync_browser_name = str(browser)
+        select.disabled = True
+        sync_btn.disabled = True
+        sync_btn.set_class(True, "-loading")
+        self._sync_spinner_timer()
+        glyph = SPINNER_FRAMES[self._spinner_idx]
+        sync_btn.label = f"{glyph} Syncing..."
+        feedback.update(
+            Text.from_markup(f"[cyan]{glyph} Extracting & filtering cookies from [bold]{browser}[/bold]...[/cyan]")
+        )
         try:
             loop = asyncio.get_running_loop()
             status = await loop.run_in_executor(
@@ -419,6 +492,8 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
                 browser,
                 self.config.cookies_path,
             )
+            self._sync_active = False
+            self._sync_spinner_timer()
             if status.is_authenticated:
                 msg = f"[bold green]✓ Successfully synced {status.count} YouTube cookies from {browser}![/bold green]"
                 if status.discarded > 0:
@@ -438,10 +513,22 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
             self.config.save()
             self.refresh_status()
         except Exception as e:
+            self._sync_active = False
+            self._sync_spinner_timer()
             feedback.update(Text.from_markup(f"[bold red]Extraction failed:[/bold red] {e}"))
+        finally:
+            self._sync_active = False
+            self._sync_spinner_timer()
+            select.disabled = False
+            sync_btn.disabled = False
+            sync_btn.set_class(False, "-loading")
+            sync_btn.label = "📥 Sync from Browser"
 
     def load_cookie_file(self) -> None:
         """Import custom cookies.txt file."""
+        if self._import_active:
+            return
+
         input_widget = self.query_one("#input-cookie-path", Input)
         feedback = self.query_one("#feedback-import", Label)
         path_str = input_widget.value.strip()
@@ -454,8 +541,35 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
             feedback.update(Text.from_markup(f"[red]File does not exist: {p}[/red]"))
             return
 
+        self._import_cookie_file_async(p)
+
+    @work(exclusive=True)
+    async def _import_cookie_file_async(self, p: Path) -> None:
+        """Run cookie file filtering and import in background executor with loading animation."""
+        load_btn = self.query_one("#btn-load-file", Button)
+        feedback = self.query_one("#feedback-import", Label)
+
+        self._import_active = True
+        self._import_file_name = p.name
+        load_btn.disabled = True
+        load_btn.set_class(True, "-loading")
+        self._sync_spinner_timer()
+        glyph = SPINNER_FRAMES[self._spinner_idx]
+        load_btn.label = f"{glyph} Loading..."
+        feedback.update(
+            Text.from_markup(f"[cyan]{glyph} Importing & filtering [bold]{p.name}[/bold]...[/cyan]")
+        )
+
         try:
-            status, discarded = import_and_filter_cookie_file(p, self.config.cookies_path)
+            loop = asyncio.get_running_loop()
+            status, discarded = await loop.run_in_executor(
+                None,
+                import_and_filter_cookie_file,
+                p,
+                self.config.cookies_path,
+            )
+            self._import_active = False
+            self._sync_spinner_timer()
             if status.is_authenticated:
                 msg = f"[bold green]✓ Imported {status.count} YouTube cookies from {p.name}![/bold green]"
                 if discarded > 0:
@@ -473,7 +587,15 @@ class AuthModal(ModalScreen[Optional[AppConfig]]):
             else:
                 feedback.update(Text.from_markup(f"[red]No valid YouTube/YouTube Music cookies found in {p.name}.[/red]"))
         except Exception as e:
+            self._import_active = False
+            self._sync_spinner_timer()
             feedback.update(Text.from_markup(f"[bold red]Import error:[/bold red] {e}"))
+        finally:
+            self._import_active = False
+            self._sync_spinner_timer()
+            load_btn.disabled = False
+            load_btn.set_class(False, "-loading")
+            load_btn.label = "📂 Load File"
 
     def clear_cookies(self) -> None:
         """Delete current cookies file."""

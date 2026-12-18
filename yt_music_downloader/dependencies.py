@@ -309,7 +309,12 @@ def print_dependency_report(
             except Exception:
                 pass
         console = Console(legacy_windows=False)
-    report = report or check_all_dependencies()
+    if report is None:
+        with console.status(
+            "[bold cyan]Scanning system dependencies & external tools...[/bold cyan]",
+            spinner="dots",
+        ):
+            report = check_all_dependencies()
 
     table = create_dependency_table(report)
     console.print()

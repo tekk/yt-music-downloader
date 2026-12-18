@@ -20,6 +20,11 @@ from PyQt6.QtWidgets import (
 
 from ...config import AppConfig
 from ...downloader import UserPlaylistSummary, YTMusicDownloader
+from ..widgets.loading_spinner import (
+    ButtonSpinnerController,
+    LoadingOverlayWidget,
+    LoadingSpinnerWidget,
+)
 
 
 class FetchPlaylistsWorker(QThread):
@@ -70,11 +75,19 @@ class PlaylistsDialog(QDialog):
         title.setFont(QFont("Montserrat", 16, QFont.Weight.Bold))
         layout.addWidget(title)
 
-        # Status / Feedback label
-        self.lbl_status = QLabel("Fetching your playlists from YouTube Music...")
+        # Status / Feedback row with inline loading spinner
+        status_row = QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(8)
+
+        self.status_spinner = LoadingSpinnerWidget(self, size=18, line_width=2.2, color="#00E5FF")
+        status_row.addWidget(self.status_spinner)
+
+        self.lbl_status = QLabel("Ready to browse your YouTube Music playlists.")
         self.lbl_status.setFont(QFont("Roboto", 12))
         self.lbl_status.setStyleSheet("color: #00E5FF; font-style: italic;")
-        layout.addWidget(self.lbl_status)
+        status_row.addWidget(self.lbl_status, stretch=1)
+        layout.addLayout(status_row)
 
         # Search Bar
         search_row = QHBoxLayout()
@@ -111,6 +124,12 @@ class PlaylistsDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         layout.addWidget(self.table)
 
+        self.loading_overlay = LoadingOverlayWidget(
+            self.table,
+            message="Fetching your playlists from YouTube Music",
+        )
+        self._refresh_spinner = ButtonSpinnerController(self.btn_refresh)
+
         # Bottom Buttons
         bottom_row = QHBoxLayout()
         bottom_row.addStretch()
@@ -133,7 +152,9 @@ class PlaylistsDialog(QDialog):
             self.worker.wait(1000)
         self.lbl_status.setText("Fetching your playlists from YouTube Music...")
         self.lbl_status.setStyleSheet("color: #00E5FF; font-style: italic;")
-        self.btn_refresh.setEnabled(False)
+        self.status_spinner.start()
+        self.loading_overlay.start("Fetching your playlists from YouTube Music")
+        self._refresh_spinner.start("Loading...")
 
         self.worker = FetchPlaylistsWorker(self.downloader)
         self.worker.success_signal.connect(self._on_playlists_loaded)
@@ -141,7 +162,9 @@ class PlaylistsDialog(QDialog):
         self.worker.start()
 
     def _on_playlists_loaded(self, playlists: List[UserPlaylistSummary]):
-        self.btn_refresh.setEnabled(True)
+        self.status_spinner.stop()
+        self.loading_overlay.stop()
+        self._refresh_spinner.stop("🔄 Refresh")
         self._all_playlists = playlists
         self._apply_filter(self.input_search.text())
         if playlists:
@@ -152,7 +175,9 @@ class PlaylistsDialog(QDialog):
             self.lbl_status.setStyleSheet("color: #FFB300;")
 
     def _on_playlists_error(self, err_text: str):
-        self.btn_refresh.setEnabled(True)
+        self.status_spinner.stop()
+        self.loading_overlay.stop()
+        self._refresh_spinner.stop("🔄 Refresh")
         if "401" in err_text or "Unauthorized" in err_text or "login" in err_text.lower():
             self.lbl_status.setText("Authentication expired. Please re-sync in Login / Cookies.")
             self.lbl_status.setStyleSheet("color: #FF5252; font-weight: bold;")

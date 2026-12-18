@@ -15,6 +15,7 @@ from textual.widgets import Button, DataTable, Input, Label
 
 from ...config import AppConfig
 from ...downloader import UserPlaylistSummary, YTMusicDownloader
+from ..widgets.progress_panel import SPINNER_FRAMES
 
 
 class PlaylistsModal(ModalScreen[Optional[UserPlaylistSummary]]):
@@ -81,6 +82,10 @@ class PlaylistsModal(ModalScreen[Optional[UserPlaylistSummary]]):
         self._all_playlists: List[UserPlaylistSummary] = []
         self._filtered_playlists: List[UserPlaylistSummary] = []
         self._selected_playlist: Optional[UserPlaylistSummary] = None
+        self._is_fetching: bool = False
+        self._fetch_message: str = "Fetching your playlists from YouTube Music..."
+        self._spinner_idx: int = 0
+        self._spinner_timer = None
 
     def action_cancel_modal(self) -> None:
         """Close modal without selection on Esc."""
@@ -104,26 +109,67 @@ class PlaylistsModal(ModalScreen[Optional[UserPlaylistSummary]]):
     def on_mount(self) -> None:
         table = self.query_one("#playlists-table", DataTable)
         table.add_columns("#", "Title", "Tracks", "Channel / Uploader", "Playlist ID")
+        self._spinner_timer = self.set_interval(0.1, self._tick_loading, pause=True)
+        self._set_fetching_state(True, "Fetching your playlists from YouTube Music...")
         self.fetch_playlists_worker()
 
-    @work(thread=True)
+    def _set_fetching_state(self, fetching: bool, message: str = "") -> None:
+        """Toggle animated loading indicator on playlists table, status label, and refresh button."""
+        self._is_fetching = fetching
+        if message:
+            self._fetch_message = message
+
+        table = self.query_one("#playlists-table", DataTable)
+        table.loading = fetching
+
+        refresh_btn = self.query_one("#btn-refresh-playlists", Button)
+        refresh_btn.disabled = fetching
+        refresh_btn.set_class(fetching, "-loading")
+
+        if fetching:
+            glyph = SPINNER_FRAMES[self._spinner_idx]
+            refresh_btn.label = f"{glyph} Refreshing"
+            status_lbl = self.query_one("#playlists-status", Label)
+            status_lbl.update(Text.from_markup(f"[bold cyan]{glyph} {self._fetch_message}[/bold cyan]"))
+            if self._spinner_timer is not None:
+                self._spinner_timer.resume()
+        else:
+            refresh_btn.label = "Refresh"
+            if self._spinner_timer is not None:
+                self._spinner_timer.pause()
+
+    def _tick_loading(self) -> None:
+        if not self._is_fetching:
+            if self._spinner_timer is not None:
+                self._spinner_timer.pause()
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % len(SPINNER_FRAMES)
+        glyph = SPINNER_FRAMES[self._spinner_idx]
+        self.query_one("#btn-refresh-playlists", Button).label = f"{glyph} Refreshing"
+        self.query_one("#playlists-status", Label).update(
+            Text.from_markup(f"[bold cyan]{glyph} {self._fetch_message}[/bold cyan]")
+        )
+
+    @work(thread=True, exclusive=True)
     def fetch_playlists_worker(self) -> None:
         """Fetch playlists in background thread."""
         try:
             playlists = self.downloader.fetch_user_playlists()
 
             def update_ui():
+                self._set_fetching_state(False)
                 self._all_playlists = playlists
-                self._apply_filter("")
+                self._apply_filter(self.query_one("#playlists-filter-input", Input).value)
                 status_lbl = self.query_one("#playlists-status", Label)
                 if playlists:
-                    status_lbl.update(Text.from_markup(f"[green]Found {len(playlists)} playlists in your library.[/green]"))
+                    status_lbl.update(Text.from_markup(f"[green]✓ Found {len(playlists)} playlists in your library.[/green]"))
                 else:
                     status_lbl.update(Text.from_markup("[yellow]No playlists found in your account.[/yellow]"))
 
             self.app.call_from_thread(update_ui)
         except Exception as e:
             def report_err():
+                self._set_fetching_state(False)
                 status_lbl = self.query_one("#playlists-status", Label)
                 err_text = str(e)
                 if "401" in err_text or "Unauthorized" in err_text or "does not exist" in err_text:
@@ -188,8 +234,7 @@ class PlaylistsModal(ModalScreen[Optional[UserPlaylistSummary]]):
             elif self._filtered_playlists:
                 self.dismiss(self._filtered_playlists[0])
         elif btn_id == "btn-refresh-playlists":
-            status_lbl = self.query_one("#playlists-status", Label)
-            status_lbl.update(Text.from_markup("[cyan]Refreshing playlists...[/cyan]"))
+            self._set_fetching_state(True, "Refreshing playlists...")
             self.fetch_playlists_worker()
         elif btn_id == "btn-close-playlists":
             self.dismiss(None)

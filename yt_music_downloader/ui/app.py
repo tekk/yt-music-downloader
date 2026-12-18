@@ -36,7 +36,7 @@ from ..downloader import (
 from .screens.auth_modal import AuthModal
 from .screens.playlists_modal import PlaylistsModal
 from .screens.settings_modal import SettingsModal
-from .widgets.progress_panel import ProgressPanel
+from .widgets.progress_panel import ProgressPanel, SPINNER_FRAMES
 from .widgets.track_table import TrackTable
 
 
@@ -68,10 +68,15 @@ class YTMusicDownloaderApp(App):
         self.downloader = YTMusicDownloader(self.config)
         self.current_playlist: Optional[PlaylistInfo] = None
         self._is_downloading = False
+        self._loading_liked = False
+        self._active_btn_spinners: dict[str, tuple[str, str]] = {}
+        self._btn_spinner_idx = 0
+        self._btn_spinner_timer = None
 
     def on_mount(self) -> None:
         """Apply theme and initial state on startup."""
         self.theme = self.config.theme or "textual-dark"
+        self._btn_spinner_timer = self.set_interval(0.1, self._tick_button_spinners, pause=True)
         self.update_auth_indicator()
 
         # Check critical system dependencies
@@ -169,6 +174,53 @@ class YTMusicDownloaderApp(App):
             badge.label = "🔓 Login"
             badge.classes = "auth-guest"
 
+    def _start_btn_loading(self, selector: str, loading_text: str) -> None:
+        """Animate a button with a braille spinner and disable it while active."""
+        try:
+            btn = self.query_one(selector, Button)
+        except Exception:
+            return
+        if selector not in self._active_btn_spinners:
+            restore_text = str(btn.label)
+        else:
+            restore_text = self._active_btn_spinners[selector][1]
+        self._active_btn_spinners[selector] = (loading_text, restore_text)
+        btn.disabled = True
+        btn.set_class(True, "-loading")
+        glyph = SPINNER_FRAMES[self._btn_spinner_idx]
+        btn.label = f"{glyph} {loading_text}"
+        if self._btn_spinner_timer is not None:
+            self._btn_spinner_timer.resume()
+
+    def _stop_btn_loading(self, selector: str, restore_text: Optional[str] = None) -> None:
+        """Stop button spinner animation and restore resting label."""
+        saved = self._active_btn_spinners.pop(selector, None)
+        final_label = restore_text or (saved[1] if saved else None)
+        try:
+            btn = self.query_one(selector, Button)
+            btn.set_class(False, "-loading")
+            btn.disabled = False
+            if final_label is not None:
+                btn.label = final_label
+        except Exception:
+            pass
+        if not self._active_btn_spinners and self._btn_spinner_timer is not None:
+            self._btn_spinner_timer.pause()
+
+    def _tick_button_spinners(self) -> None:
+        if not self._active_btn_spinners:
+            if self._btn_spinner_timer is not None:
+                self._btn_spinner_timer.pause()
+            return
+        self._btn_spinner_idx = (self._btn_spinner_idx + 1) % len(SPINNER_FRAMES)
+        glyph = SPINNER_FRAMES[self._btn_spinner_idx]
+        for selector, (loading_text, _) in list(self._active_btn_spinners.items()):
+            try:
+                btn = self.query_one(selector, Button)
+                btn.label = f"{glyph} {loading_text}"
+            except Exception:
+                pass
+
     def log_message(self, message: str) -> None:
         """Write to activity log."""
         try:
@@ -231,6 +283,7 @@ class YTMusicDownloaderApp(App):
             return
 
         self.log_message("[bold cyan]Loading Liked Songs from YouTube Music...[/bold cyan]")
+        self._loading_liked = True
         url_input = self.query_one("#url-input", Input)
         url_input.value = "https://music.youtube.com/playlist?list=LM"
         self.action_inspect_url()
@@ -277,16 +330,28 @@ class YTMusicDownloaderApp(App):
         """Fetch tracklist metadata in background thread."""
         url = self.query_one("#url-input", Input).value.strip()
         if not url:
+            self._loading_liked = False
             self.log_message("[red]Please enter a YouTube Music URL.[/red]")
             return
 
         self.fetch_url_worker(url)
 
-    @work(thread=True)
+    @work(thread=True, exclusive=True)
     def fetch_url_worker(self, url: str) -> None:
         """Inspect and parse URL metadata without blocking UI."""
-        self.call_from_thread(self.log_message, f"Fetching playlist info for [cyan]{url}[/cyan]...")
-        self.call_from_thread(self.query_one("#inspect-btn", Button).set_class, True, "-loading")
+        def start_inspect_ui():
+            self.log_message(f"Fetching playlist info for [cyan]{url}[/cyan]...")
+            self._start_btn_loading("#inspect-btn", "Fetching")
+            if self._loading_liked:
+                self._start_btn_loading("#btn-liked-songs", "Loading")
+            self.query_one("#tracks-widget", TrackTable).set_loading(True)
+            self.query_one("#progress-panel", ProgressPanel).set_busy(
+                True,
+                status_text="Fetching playlist & track metadata...",
+                indeterminate=True,
+            )
+
+        self.call_from_thread(start_inspect_ui)
 
         try:
             playlist_info = self.downloader.fetch_info(url)
@@ -294,8 +359,11 @@ class YTMusicDownloaderApp(App):
             already_done = self.downloader.check_existing_tracks(playlist_info)
 
             def update_ui():
-                self.query_one("#inspect-btn", Button).set_class(False, "-loading")
+                self._loading_liked = False
+                self._stop_btn_loading("#inspect-btn", "🔍 Inspect")
+                self._stop_btn_loading("#btn-liked-songs", "♥ Liked Songs")
                 table = self.query_one("#tracks-widget", TrackTable)
+                table.set_loading(False)
                 table.populate(playlist_info.tracks)
                 extra = f" ({already_done} already downloaded)" if already_done > 0 else ""
                 self.log_message(
@@ -316,7 +384,14 @@ class YTMusicDownloaderApp(App):
 
         except Exception as e:
             def report_error():
-                self.query_one("#inspect-btn", Button).set_class(False, "-loading")
+                self._loading_liked = False
+                self._stop_btn_loading("#inspect-btn", "🔍 Inspect")
+                self._stop_btn_loading("#btn-liked-songs", "♥ Liked Songs")
+                self.query_one("#tracks-widget", TrackTable).set_loading(False)
+                self.query_one("#progress-panel", ProgressPanel).set_busy(
+                    False,
+                    status_text=f"Failed to fetch URL: {e}",
+                )
                 self.log_message(f"[bold red]Failed to fetch URL:[/bold red] {e}")
 
             self.call_from_thread(report_error)
@@ -352,9 +427,17 @@ class YTMusicDownloaderApp(App):
             self.log_message(f"[bold red]Cannot start download:[/bold red] {ffmpeg_err}")
             return
 
+        if self._is_downloading:
+            return
+
         self._is_downloading = True
-        self.query_one("#download-btn", Button).disabled = True
+        self._start_btn_loading("#download-btn", "Downloading")
         self.query_one("#cancel-btn", Button).disabled = False
+        self.query_one("#progress-panel", ProgressPanel).set_busy(
+            True,
+            status_text="Preparing download...",
+            indeterminate=True,
+        )
 
         self.download_worker(self.current_playlist)
 
@@ -363,8 +446,9 @@ class YTMusicDownloaderApp(App):
         if self._is_downloading:
             self.log_message("[yellow]Cancelling download...[/yellow]")
             self.downloader.cancel()
+            self.query_one("#cancel-btn", Button).disabled = True
             panel = self.query_one("#progress-panel", ProgressPanel)
-            panel.set_status("Cancelling...")
+            panel.set_busy(True, status_text="Cancelling...", indeterminate=True)
 
     def action_handle_escape(self) -> None:
         """Handle Esc keypress: dismiss modal, cancel download, or clear focus."""
@@ -402,6 +486,11 @@ class YTMusicDownloaderApp(App):
         def on_progress_update(p: DownloadProgressUpdate):
             def ui():
                 panel = self.query_one("#progress-panel", ProgressPanel)
+                is_postproc = any(
+                    kw in p.status_text
+                    for kw in ("Re-encoding", "Embedding", "Writing", "Processing")
+                )
+                is_connecting = p.track_percent <= 0.0 and p.total_bytes <= 0
                 panel.update_track(
                     percent=p.track_percent,
                     downloaded=p.downloaded_bytes,
@@ -409,6 +498,7 @@ class YTMusicDownloaderApp(App):
                     speed=p.speed,
                     eta=p.eta,
                     status_text=f"[{p.track_index}/{p.total_tracks}] {p.track_artist} - {p.track_title}: {p.status_text}",
+                    indeterminate=(is_postproc or is_connecting),
                 )
                 panel.update_overall(
                     completed=p.overall_completed,
@@ -432,9 +522,9 @@ class YTMusicDownloaderApp(App):
         finally:
             def finish_ui():
                 self._is_downloading = False
-                self.query_one("#download-btn", Button).disabled = False
+                self._stop_btn_loading("#download-btn", "⬇ Download All")
                 self.query_one("#cancel-btn", Button).disabled = True
                 panel = self.query_one("#progress-panel", ProgressPanel)
-                panel.set_status("Download finished")
+                panel.set_busy(False, status_text="Download finished")
 
             self.call_from_thread(finish_ui)

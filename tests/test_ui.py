@@ -381,4 +381,146 @@ async def test_app_start_download_all_done_blocks(tmp_path):
             assert app._is_downloading is False
 
 
+@pytest.mark.asyncio
+async def test_tui_progress_panel_and_track_table_loading_animations(tmp_path):
+    """Verify TUI ProgressPanel indeterminate bar/spinner and TrackTable loading & row spinners."""
+    from textual.widgets import DataTable
+
+    cfg = AppConfig(download_dir=str(tmp_path))
+    app = YTMusicDownloaderApp(config=cfg)
+
+    async with app.run_test() as pilot:
+        panel = app.query_one("#progress-panel", ProgressPanel)
+        cur_bar = panel.query_one("#current-progress-bar", ProgressBar)
+        ticker = panel.query_one("#status-ticker", Label)
+
+        # Activate busy indeterminate mode
+        panel.set_busy(True, status_text="Fetching playlist metadata...", indeterminate=True)
+        await pilot.pause()
+        assert panel.is_busy is True
+        assert cur_bar.total is None
+        first_ticker = str(ticker.render())
+        assert "Fetching playlist metadata..." in first_ticker
+
+        panel._tick_spinner()
+        assert str(ticker.render()) != first_ticker
+
+        # Switch to determinate byte download progress
+        panel.update_track(
+            percent=64.0,
+            downloaded=640000,
+            total=1000000,
+            speed=320000,
+            eta=1,
+            status_text="Downloading (64.0%)",
+            indeterminate=False,
+        )
+        assert cur_bar.total == 100
+        assert cur_bar.progress == 64.0
+
+        # Switch to indeterminate during FFmpeg postprocessing
+        panel.update_track(
+            percent=95.0,
+            downloaded=1000000,
+            total=1000000,
+            speed=0.0,
+            eta=0,
+            status_text="Re-encoding to MP3...",
+            indeterminate=True,
+        )
+        assert cur_bar.total is None
+
+        panel.reset()
+        assert panel.is_busy is False
+        assert cur_bar.total == 100
+
+        # TrackTable loading indicator & active row spinner updates
+        table_widget = app.query_one("#tracks-widget", TrackTable)
+        dt = table_widget.query_one(DataTable)
+        table_widget.set_loading(True)
+        await pilot.pause()
+        assert dt.loading is True
+
+        table_widget.set_loading(False)
+        await pilot.pause()
+        assert dt.loading is False
+
+        t1 = TrackInfo(index=1, title="Track 1", artist="Artist 1", duration=120, status="Downloading", percent=0.0)
+        t2 = TrackInfo(index=2, title="Track 2", artist="Artist 2", duration=180, status="Converting", percent=95.0)
+        table_widget.populate([t1, t2])
+        assert table_widget._has_active_tracks() is True
+        cell_before = str(dt.get_cell("track-1", "status"))
+        table_widget._tick_active_rows()
+        cell_after = str(dt.get_cell("track-1", "status"))
+        assert cell_before != cell_after
+
+        t1.status = "Done"
+        t2.status = "Done"
+        table_widget.update_track(t1)
+        table_widget.update_track(t2)
+        assert table_widget._has_active_tracks() is False
+
+
+@pytest.mark.asyncio
+async def test_tui_auth_modal_async_import_and_sync(tmp_path, monkeypatch):
+    """Verify AuthModal async cookie sync and file import restore button state cleanly."""
+    from yt_music_downloader.browser_auth import CookieStatus
+
+    target_cookies = tmp_path / "saved_cookies.txt"
+    raw_cookies = tmp_path / "exported_cookies.txt"
+    raw_cookies.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\ttoken123\n"
+        ".example.com\tTRUE\t/\tTRUE\t2147483647\tother\tignored\n",
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig(cookies_path=str(target_cookies), download_dir=str(tmp_path))
+    app = YTMusicDownloaderApp(config=cfg)
+
+    fake_sync_status = CookieStatus(
+        exists=True,
+        count=2,
+        has_youtube=True,
+        is_authenticated=True,
+        auth_cookies=["LOGIN_INFO"],
+        file_path=str(target_cookies),
+        discarded=4,
+    )
+    monkeypatch.setattr(
+        "yt_music_downloader.ui.screens.auth_modal.extract_from_installed_browser",
+        lambda browser, out: fake_sync_status,
+    )
+
+    async with app.run_test() as pilot:
+        auth_screen = AuthModal(cfg)
+        app.push_screen(auth_screen)
+        await pilot.pause()
+
+        tabs = auth_screen.query_one("#auth-tabs", TabbedContent)
+
+        # Test Tab 2: 1-Click Sync
+        tabs.active = "tab-sync"
+        await pilot.pause()
+        sync_btn = auth_screen.query_one("#btn-sync-browser", Button)
+        sync_btn.press()
+        await pilot.pause(0.1)
+        assert sync_btn.disabled is False
+        assert "Sync from Browser" in str(sync_btn.label)
+        assert "Successfully synced" in str(auth_screen.query_one("#feedback-sync", Label).render())
+
+        # Test Tab 3: Async Import File
+        tabs.active = "tab-import"
+        await pilot.pause()
+        path_input = auth_screen.query_one("#input-cookie-path", Input)
+        path_input.value = str(raw_cookies)
+        load_btn = auth_screen.query_one("#btn-load-file", Button)
+        load_btn.press()
+        await pilot.pause(0.15)
+        assert load_btn.disabled is False
+        assert "Load File" in str(load_btn.label)
+        assert "Imported 1 YouTube cookies" in str(auth_screen.query_one("#feedback-import", Label).render())
+
+
+
 

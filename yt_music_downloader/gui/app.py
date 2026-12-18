@@ -41,6 +41,7 @@ from .dialogs.dependencies_dialog import DependenciesDialog
 from .dialogs.playlists_dialog import PlaylistsDialog
 from .dialogs.settings_dialog import SettingsDialog
 from .styles import DARK_THEME_QSS, get_app_icon, load_application_fonts
+from .widgets.loading_spinner import ButtonSpinnerController
 from .widgets.progress_card import ProgressCardWidget
 from .widgets.track_table import TrackTableWidget
 
@@ -101,6 +102,7 @@ class MainWindow(QMainWindow):
         self.inspect_worker: Optional[InspectWorker] = None
         self.download_worker: Optional[DownloadWorker] = None
         self._is_downloading = False
+        self._loading_liked = False
 
         self.setWindowTitle("YouTube Music Downloader")
         app_icon = get_app_icon()
@@ -289,6 +291,11 @@ class MainWindow(QMainWindow):
         self.progress_card = ProgressCardWidget()
         main_layout.addWidget(self.progress_card)
 
+        # Animated button controllers for long-running actions
+        self._inspect_spinner = ButtonSpinnerController(self.btn_inspect)
+        self._liked_spinner = ButtonSpinnerController(self.btn_liked)
+        self._download_spinner = ButtonSpinnerController(self.btn_download)
+
         self._on_format_changed()
 
     def _setup_shortcuts(self):
@@ -353,12 +360,27 @@ class MainWindow(QMainWindow):
     def inspect_url(self):
         url = self.input_url.text().strip()
         if not url:
+            self._loading_liked = False
             self.log_message("Please enter a YouTube Music URL.")
             return
 
-        self.btn_inspect.setEnabled(False)
-        self.btn_inspect.setText("Fetching...")
-        self.progress_card.set_status(f"Inspecting URL: {url}")
+        if self.inspect_worker and self.inspect_worker.isRunning():
+            return
+
+        self._inspect_spinner.start("Fetching...")
+        if self._loading_liked:
+            self._liked_spinner.start("Loading Liked...")
+            loading_msg = "Fetching your Liked Songs from YouTube Music"
+        else:
+            loading_msg = "Fetching playlist & track metadata"
+
+        self.tabs.setCurrentIndex(0)
+        self.track_table.show_loading(loading_msg)
+        self.progress_card.set_busy(
+            True,
+            status_text=f"Inspecting URL: {url}",
+            indeterminate_track=True,
+        )
         self.log_message(f"Fetching playlist info for {url}...")
 
         self.inspect_worker = InspectWorker(self.downloader, url)
@@ -367,8 +389,11 @@ class MainWindow(QMainWindow):
         self.inspect_worker.start()
 
     def _on_inspect_success(self, info: PlaylistInfo):
-        self.btn_inspect.setEnabled(True)
-        self.btn_inspect.setText("🔍 Inspect")
+        self._loading_liked = False
+        self._inspect_spinner.stop("🔍 Inspect")
+        self._liked_spinner.stop("♥ Liked Songs")
+        self.track_table.hide_loading()
+        self.progress_card.set_busy(False)
         self.current_playlist = info
 
         already_done = self.downloader.check_existing_tracks(info)
@@ -390,9 +415,11 @@ class MainWindow(QMainWindow):
             )
 
     def _on_inspect_error(self, err: str):
-        self.btn_inspect.setEnabled(True)
-        self.btn_inspect.setText("🔍 Inspect")
-        self.progress_card.set_status(f"Inspection error: {err}")
+        self._loading_liked = False
+        self._inspect_spinner.stop("🔍 Inspect")
+        self._liked_spinner.stop("♥ Liked Songs")
+        self.track_table.hide_loading()
+        self.progress_card.set_busy(False, status_text=f"Inspection error: {err}")
         self.log_message(f"Failed to fetch URL: {err}")
 
     def load_liked_songs(self):
@@ -407,6 +434,7 @@ class MainWindow(QMainWindow):
             self.open_auth_dialog()
             return
 
+        self._loading_liked = True
         self.input_url.setText("https://music.youtube.com/playlist?list=LM")
         self.inspect_url()
 
@@ -449,7 +477,7 @@ class MainWindow(QMainWindow):
             self.btn_browse_dir.setToolTip(f"Download Directory: {self.config.download_dir}")
 
     def open_dependencies_dialog(self):
-        dialog = DependenciesDialog(self)
+        dialog = DependenciesDialog(self, async_init=True)
         dialog.exec()
         ffmpeg_stat = check_ffmpeg()
         self.banner_ffmpeg.setVisible(not ffmpeg_stat.available)
@@ -495,9 +523,14 @@ class MainWindow(QMainWindow):
             return
 
         self._is_downloading = True
-        self.btn_download.setEnabled(False)
+        self._download_spinner.start("Downloading...")
         self.btn_cancel.setEnabled(True)
         self.progress_card.reset()
+        self.progress_card.set_busy(
+            True,
+            status_text="Preparing download...",
+            indeterminate_track=True,
+        )
 
         already_done = len(self.current_playlist.tracks) - len(undownloaded)
         if already_done > 0:
@@ -527,9 +560,19 @@ class MainWindow(QMainWindow):
         if self._is_downloading:
             self.log_message("Cancelling download...")
             self.downloader.cancel()
-            self.progress_card.set_status("Cancelling download...")
+            self.btn_cancel.setEnabled(False)
+            self.progress_card.set_busy(
+                True,
+                status_text="Cancelling download...",
+                indeterminate_track=True,
+            )
 
     def _on_download_progress(self, p: DownloadProgressUpdate):
+        is_postproc = any(
+            kw in p.status_text
+            for kw in ("Re-encoding", "Embedding", "Writing", "Processing")
+        )
+        is_connecting = p.track_percent <= 0.0 and p.total_bytes <= 0
         self.progress_card.update_track(
             percent=p.track_percent,
             downloaded=p.downloaded_bytes,
@@ -537,6 +580,7 @@ class MainWindow(QMainWindow):
             speed=p.speed,
             eta=p.eta,
             status_text=f"[{p.track_index}/{p.total_tracks}] {p.track_artist} - {p.track_title}: {p.status_text}",
+            indeterminate=(is_postproc or is_connecting),
         )
         self.progress_card.update_overall(
             completed=p.overall_completed,
@@ -546,9 +590,9 @@ class MainWindow(QMainWindow):
 
     def _on_download_finished(self, success: bool, message: str):
         self._is_downloading = False
-        self.btn_download.setEnabled(True)
+        self._download_spinner.stop("⬇ Start Download")
         self.btn_cancel.setEnabled(False)
-        self.progress_card.set_status(message)
+        self.progress_card.set_busy(False, status_text=message)
         self.log_message(f"Download process ended: {message}")
 
     def _on_format_changed(self):

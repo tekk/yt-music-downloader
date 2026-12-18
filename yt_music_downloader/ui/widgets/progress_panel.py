@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, Vertical
 from textual.widget import Widget
 from textual.widgets import Label, ProgressBar
+
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 
 def format_bytes(b: int | float) -> str:
@@ -43,6 +47,13 @@ class ProgressPanel(Widget):
     }
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._is_busy: bool = False
+        self._spinner_idx: int = 0
+        self._status_text: str = "Ready"
+        self._spinner_timer = None
+
     def compose(self) -> ComposeResult:
         with Vertical(id="progress-inner"):
             # Current Track Progress
@@ -62,6 +73,58 @@ class ProgressPanel(Widget):
             # Status ticker
             yield Label("Status: Ready", id="status-ticker")
 
+    def on_mount(self) -> None:
+        self._spinner_timer = self.set_interval(0.1, self._tick_spinner, pause=True)
+
+    @property
+    def is_busy(self) -> bool:
+        """Return True when the progress panel loading spinner is active."""
+        return self._is_busy
+
+    def _tick_spinner(self) -> None:
+        if not self._is_busy:
+            if self._spinner_timer is not None:
+                self._spinner_timer.pause()
+            return
+        self._spinner_idx = (self._spinner_idx + 1) % len(SPINNER_FRAMES)
+        self._refresh_ticker()
+
+    def _refresh_ticker(self) -> None:
+        ticker = self.query_one("#status-ticker", Label)
+        if self._is_busy:
+            glyph = SPINNER_FRAMES[self._spinner_idx]
+            ticker.update(f"Status: {glyph} {self._status_text}")
+        else:
+            ticker.update(f"Status: {self._status_text}")
+
+    def set_track_indeterminate(self, indeterminate: bool) -> None:
+        """Toggle indeterminate pulsing animation on the current track progress bar."""
+        bar = self.query_one("#current-progress-bar", ProgressBar)
+        if indeterminate:
+            if bar.total is not None:
+                bar.update(total=None)
+        else:
+            if bar.total is None:
+                bar.update(total=100, progress=0)
+
+    def set_busy(
+        self,
+        busy: bool,
+        status_text: str = "",
+        indeterminate: bool = False,
+    ) -> None:
+        """Start or stop the status spinner and optional indeterminate bar animation."""
+        self._is_busy = busy
+        if status_text:
+            self._status_text = status_text
+        if self._spinner_timer is not None:
+            if busy:
+                self._spinner_timer.resume()
+            else:
+                self._spinner_timer.pause()
+        self.set_track_indeterminate(busy and indeterminate)
+        self._refresh_ticker()
+
     def update_track(
         self,
         percent: float,
@@ -70,10 +133,18 @@ class ProgressPanel(Widget):
         speed: float,
         eta: int,
         status_text: str = "",
+        indeterminate: Optional[bool] = None,
     ) -> None:
         """Update single track progress."""
         bar = self.query_one("#current-progress-bar", ProgressBar)
-        bar.progress = min(100.0, max(0.0, percent))
+        clamped = min(100.0, max(0.0, percent))
+        if indeterminate is True:
+            self.set_track_indeterminate(True)
+        else:
+            if bar.total is None:
+                bar.update(total=100, progress=clamped)
+            else:
+                bar.progress = clamped
 
         stat_label = self.query_one("#current-stat", Label)
         dl_str = format_bytes(downloaded)
@@ -102,11 +173,13 @@ class ProgressPanel(Widget):
 
     def set_status(self, text: str) -> None:
         """Set the status ticker text."""
-        ticker = self.query_one("#status-ticker", Label)
-        ticker.update(f"Status: {text}")
+        self._status_text = text
+        self._refresh_ticker()
 
     def reset(self) -> None:
-        """Reset progress bars to zero."""
+        """Reset progress bars and loading spinners to idle state."""
+        self.set_busy(False)
+        self.set_track_indeterminate(False)
         self.query_one("#current-progress-bar", ProgressBar).progress = 0
         self.query_one("#overall-progress-bar", ProgressBar).progress = 0
         self.query_one("#current-stat", Label).update("0.0% • 0 B / 0 B")

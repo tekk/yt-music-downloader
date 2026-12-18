@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt
+from typing import Optional
+
+from PyQt6.QtCore import QThread, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QGuiApplication
 from PyQt6.QtWidgets import (
     QDialog,
@@ -17,20 +19,41 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ...dependencies import check_all_dependencies, get_ffmpeg_install_guide, get_os_info
+from ...dependencies import (
+    DependencyReport,
+    check_all_dependencies,
+    get_ffmpeg_install_guide,
+    get_os_info,
+)
+from ..widgets.loading_spinner import (
+    ButtonSpinnerController,
+    LoadingOverlayWidget,
+    LoadingSpinnerWidget,
+)
+
+
+class DependenciesCheckWorker(QThread):
+    """Background worker scanning system binaries and installed browsers."""
+
+    finished_signal = pyqtSignal(object)
+
+    def run(self):
+        report = check_all_dependencies()
+        self.finished_signal.emit(report)
 
 
 class DependenciesDialog(QDialog):
     """Modal dialog displaying system external dependencies status."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, async_init: bool = False):
         super().__init__(parent)
         self.setWindowTitle("System Dependencies & External Tools")
         self.setMinimumSize(720, 480)
         self.resize(760, 520)
+        self.worker: Optional[DependenciesCheckWorker] = None
 
         self._build_ui()
-        self.refresh_dependencies()
+        self.refresh_dependencies(async_mode=async_init)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -63,6 +86,11 @@ class DependenciesDialog(QDialog):
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         layout.addWidget(self.table)
+
+        self.loading_overlay = LoadingOverlayWidget(
+            self.table,
+            message="Scanning system dependencies & tools",
+        )
 
         # Install Guide Card (shown if FFmpeg is missing)
         self.guide_card = QFrame()
@@ -102,8 +130,16 @@ class DependenciesDialog(QDialog):
         btn_layout.setSpacing(10)
 
         self.btn_refresh = QPushButton("🔄 Re-check")
-        self.btn_refresh.clicked.connect(self.refresh_dependencies)
+        self.btn_refresh.clicked.connect(lambda: self.refresh_dependencies(async_mode=True))
         btn_layout.addWidget(self.btn_refresh)
+        self._refresh_spinner = ButtonSpinnerController(self.btn_refresh)
+
+        self.scan_spinner = LoadingSpinnerWidget(self, size=18, line_width=2.2, color="#00E5FF")
+        btn_layout.addWidget(self.scan_spinner)
+
+        self.lbl_scan_status = QLabel("")
+        self.lbl_scan_status.setStyleSheet("color: #00E5FF; font-style: italic;")
+        btn_layout.addWidget(self.lbl_scan_status)
 
         btn_layout.addStretch()
 
@@ -113,9 +149,34 @@ class DependenciesDialog(QDialog):
 
         layout.addLayout(btn_layout)
 
-    def refresh_dependencies(self):
+    def refresh_dependencies(self, async_mode: bool = False):
         """Scan system dependencies and update table."""
-        report = check_all_dependencies()
+        if not async_mode:
+            report = check_all_dependencies()
+            self._populate_report(report)
+            return
+
+        if self.worker and self.worker.isRunning():
+            return
+
+        self.scan_spinner.start()
+        self.lbl_scan_status.setText("Scanning PATH and browsers...")
+        self.loading_overlay.start("Scanning system dependencies & tools")
+        self._refresh_spinner.start("Scanning...")
+
+        self.worker = DependenciesCheckWorker()
+        self.worker.finished_signal.connect(self._on_scan_finished)
+        self.worker.start()
+
+    def _on_scan_finished(self, report: DependencyReport):
+        self.scan_spinner.stop()
+        self.lbl_scan_status.setText("")
+        self.loading_overlay.stop()
+        self._refresh_spinner.stop("🔄 Re-check")
+        self._populate_report(report)
+
+    def _populate_report(self, report: DependencyReport):
+        """Populate table rows from a DependencyReport."""
         self.table.setRowCount(len(report.items))
 
         ffmpeg_missing = False
@@ -168,3 +229,16 @@ class DependenciesDialog(QDialog):
         if clipboard:
             clipboard.setText(self.lbl_guide_text.text().strip())
             QMessageBox.information(self, "Copied", "Installation command copied to clipboard!")
+
+    def _cleanup_worker(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.quit()
+            self.worker.wait(1000)
+
+    def closeEvent(self, event):
+        self._cleanup_worker()
+        super().closeEvent(event)
+
+    def done(self, r):
+        self._cleanup_worker()
+        super().done(r)
