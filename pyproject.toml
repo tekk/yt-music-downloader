@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-    { name = "Peter Javorsky", email = "tekk.sk@gmail.com" }
+    { name = "OM7TEK" }
 ]
 keywords = [
     "youtube-music",

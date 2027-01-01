@@ -34,7 +34,7 @@ Version: $VERSION
 Section: sound
 Priority: optional
 Architecture: amd64
-Maintainer: Peter Javorsky <tekk.sk@gmail.com>
+Maintainer: OM7TEK <https://www.om7tek.com/contact/>
 Depends: ffmpeg
 Homepage: https://github.com/tekk/yt-music-downloader
 Description: YouTube Music Downloader with TUI and Desktop GUI
